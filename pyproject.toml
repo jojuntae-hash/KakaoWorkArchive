@@ -1,0 +1,17 @@
+[project]
+name = "kakao-work-archive"
+version = "0.2.1"
+description = "Windows KakaoTalk AI work archive"
+requires-python = ">=3.11"
+dependencies = ["PySide6>=6.7", "openai>=1.50", "pywinauto>=0.6.9", "keyring>=25.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+
+[project.scripts]
+kakao-work-archive = "kakao_archive.app:main"
+
