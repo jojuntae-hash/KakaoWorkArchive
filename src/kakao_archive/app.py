@@ -5,8 +5,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from PySide6.QtCore import QSettings, QStandardPaths, Qt
-from PySide6.QtWidgets import (QApplication, QFrame, QHBoxLayout, QLabel, QMainWindow,
-                               QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout,
+                               QHBoxLayout, QLabel, QMainWindow, QPushButton,
+                               QRadioButton, QTableWidget, QTableWidgetItem,
+                               QVBoxLayout, QWidget)
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QLineEdit, QMessageBox, QPlainTextEdit,
                                QSpinBox, QAbstractItemView)
@@ -101,10 +103,31 @@ class MainWindow(QMainWindow):
     def appearance(self):
         dialog = QDialog(self)
         dialog.setWindowTitle("화면 설정")
-        form = QFormLayout(dialog)
-        theme = QComboBox()
-        theme.addItems(THEMES)
-        theme.setCurrentText(self.theme)
+        layout = QVBoxLayout(dialog)
+        layout.addWidget(QLabel("테마 미리보기"))
+        previews = QGridLayout()
+        group = QButtonGroup(dialog)
+        theme_buttons = {}
+        for index, (name, colors) in enumerate(THEMES.items()):
+            card = QFrame()
+            card.setObjectName("themePreview")
+            card.setStyleSheet("QFrame#themePreview { background:white; border:1px solid #CBD5E1; border-radius:8px; }")
+            card_layout = QVBoxLayout(card)
+            choice = QRadioButton(name)
+            choice.setChecked(name == self.theme)
+            group.addButton(choice)
+            theme_buttons[choice] = name
+            card_layout.addWidget(choice)
+            swatches = QHBoxLayout()
+            for color in colors:
+                chip = QFrame()
+                chip.setFixedHeight(28)
+                chip.setStyleSheet(f"background:{color}; border:1px solid #AAB5BE; border-radius:4px;")
+                swatches.addWidget(chip)
+            card_layout.addLayout(swatches)
+            previews.addWidget(card, index // 2, index % 2)
+        layout.addLayout(previews)
+        form = QFormLayout()
         scale = QSpinBox()
         scale.setRange(90, 140)
         scale.setSingleStep(5)
@@ -112,17 +135,27 @@ class MainWindow(QMainWindow):
         scale.setValue(self.scale)
         reset = QPushButton("기본값으로 초기화")
 
-        def preview():
-            self.apply_theme(theme.currentText(), scale.value())
+        def preview(button=None):
+            selected = theme_buttons.get(button, self.theme)
+            self.apply_theme(selected, scale.value())
             self.settings.setValue("theme", self.theme)
             self.settings.setValue("scale", self.scale)
 
-        theme.currentTextChanged.connect(preview)
-        scale.valueChanged.connect(preview)
-        reset.clicked.connect(lambda: (theme.setCurrentText("QUIET DESK"), scale.setValue(100)))
-        form.addRow("테마", theme)
+        group.buttonClicked.connect(preview)
+        scale.valueChanged.connect(lambda: preview(group.checkedButton()))
+
+        def reset_defaults():
+            for button, name in theme_buttons.items():
+                if name == "QUIET DESK":
+                    button.setChecked(True)
+                    break
+            scale.setValue(100)
+            preview(group.checkedButton())
+
+        reset.clicked.connect(reset_defaults)
         form.addRow("글자 크기", scale)
         form.addRow(reset)
+        layout.addLayout(form)
         dialog.exec()
 
     def refresh(self):
