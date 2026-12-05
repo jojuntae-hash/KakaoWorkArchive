@@ -52,6 +52,7 @@ class MainWindow(QMainWindow):
         sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(220)
         nav = QVBoxLayout(sidebar); brand = QLabel("WORK ARCHIVE"); brand.setObjectName("brand"); nav.addWidget(brand)
         for label, action in (("직접 추가", self.add_item), ("받은 파일 가져오기", self.import_files),
+                              ("지정 폴더 확인", self.scan_inbox), ("가져올 폴더 설정", self.choose_inbox),
                               ("화면 설정", self.appearance)):
             button = QPushButton(label)
             button.setObjectName("nav")
@@ -198,12 +199,38 @@ class MainWindow(QMainWindow):
 
     def import_files(self):
         filenames, _ = QFileDialog.getOpenFileNames(self, "카카오톡에서 내려받은 파일 선택")
+        self.import_paths([Path(name) for name in filenames])
+
+    def choose_inbox(self):
+        current = self.settings.value("inbox", "", type=str)
+        folder = QFileDialog.getExistingDirectory(self, "업무자료 전용 다운로드 폴더 선택", current)
+        if folder:
+            self.settings.setValue("inbox", folder)
+            self.status.setText(f"가져올 폴더: {folder}")
+        return folder
+
+    def scan_inbox(self):
+        folder = self.settings.value("inbox", "", type=str) or self.choose_inbox()
+        if not folder:
+            return
+        try:
+            files = sorted(path for path in Path(folder).iterdir()
+                           if not path.is_symlink() and path.is_file()
+                           and path.suffix.lower() not in {".tmp", ".part", ".crdownload"})
+        except OSError as exc:
+            self.status.setText(f"폴더를 읽을 수 없습니다: {exc}")
+            return
+        if not files:
+            self.status.setText("가져올 파일이 없습니다.")
+            return
+        self.import_paths(files)
+
+    def import_paths(self, filenames):
         if not filenames:
             return
         added = duplicates = 0
         failures = []
-        for filename in filenames:
-            path = Path(filename)
+        for path in filenames:
             try:
                 if self.repo.import_attachment(path):
                     added += 1
