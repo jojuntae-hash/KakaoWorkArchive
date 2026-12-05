@@ -24,6 +24,10 @@ CREATE TABLE IF NOT EXISTS collection_checkpoints (
     last_seen_fingerprint TEXT,
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+CREATE TABLE IF NOT EXISTS item_analyses (
+    item_id INTEGER PRIMARY KEY REFERENCES archive_items(id),
+    result_json TEXT NOT NULL
+);
 """
 
 
@@ -36,6 +40,19 @@ class ArchiveRepository:
 
     def connect(self):
         return sqlite3.connect(self.path)
+
+    def save_analysis(self, item_id: int, result_json: str):
+        with closing(self.connect()) as db, db:
+            db.execute(
+                "INSERT INTO item_analyses VALUES (?, ?) "
+                "ON CONFLICT(item_id) DO UPDATE SET result_json=excluded.result_json",
+                (item_id, result_json),
+            )
+
+    def get_analysis(self, item_id: int) -> str | None:
+        with closing(self.connect()) as db:
+            row = db.execute("SELECT result_json FROM item_analyses WHERE item_id=?", (item_id,)).fetchone()
+            return row[0] if row else None
 
     def add(self, item: ArchiveItem, fingerprint: str | None = None) -> int:
         with self.connect() as db:

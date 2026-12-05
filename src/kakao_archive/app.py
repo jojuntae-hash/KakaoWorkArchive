@@ -4,7 +4,7 @@ import sqlite3
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import QSettings, QStandardPaths, Qt
+from PySide6.QtCore import QSettings, QStandardPaths, Qt, QThread, Signal
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMainWindow, QPushButton,
                                QRadioButton, QTableWidget, QTableWidgetItem,
@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog
 from .kakao_probe import probe
 from .models import ArchiveItem, EvidenceStatus
 from .storage import ArchiveRepository
+from .analysis import ACCOUNT, SERVICE, AnalysisResult, analyze_text, credentials, failure_message
 
 
 STYLE = """
@@ -42,6 +43,28 @@ THEMES = {
 STATUS = dict(zip(EvidenceStatus, ("사실", "추정", "확인 필요")))
 
 
+class AnalysisJob(QThread):
+    succeeded = Signal(int, str)
+    failed = Signal(str)
+
+    def __init__(self, item, parent):
+        super().__init__(parent)
+        self.item_id = item["id"]
+        self.title = item["title"]
+        self.content = item["content"]
+
+    def run(self):
+        try:
+            key = credentials().get_password(SERVICE, ACCOUNT)
+            if not key:
+                raise ValueError("API 키가 없습니다.")
+            result = analyze_text(key, self.title, self.content)
+        except Exception as exc:
+            self.failed.emit(failure_message(exc))
+        else:
+            self.succeeded.emit(self.item_id, result.model_dump_json())
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -50,6 +73,7 @@ class MainWindow(QMainWindow):
         self.data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
         self.repo = ArchiveRepository(self.data / "archive.db")
         self.settings = QSettings("WorkArchive", "Appearance")
+        self.analysis_job = None
         self.default_originals = self.data / "originals"
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
         sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(220)
@@ -57,6 +81,7 @@ class MainWindow(QMainWindow):
         for label, action in (("직접 추가", self.add_item), ("받은 파일 가져오기", self.import_files),
                               ("지정 폴더 확인", self.scan_inbox), ("가져올 폴더 설정", self.choose_inbox),
                               ("사진·첨부 저장 위치", self.choose_storage),
+                              ("OpenAI API 키 설정", self.configure_api_key),
                               ("화면 설정", self.appearance)):
             button = QPushButton(label)
             button.setObjectName("nav")
@@ -68,7 +93,7 @@ class MainWindow(QMainWindow):
         collect = QPushButton("카카오톡 수집 가능성 확인"); collect.setObjectName("primary"); collect.clicked.connect(self.run_probe); top.addWidget(collect); content.addLayout(top)
         cards = QHBoxLayout()
         self.metrics = []
-        for label, value in (("최근 자료", "0"), ("확인 필요", "0"), ("첨부 자료", "0"), ("AI 분석", "준비 중")):
+        for label, value in (("최근 자료", "0"), ("확인 필요", "0"), ("첨부 자료", "0"), ("AI 분석", "수동 실행")):
             card = QFrame(); card.setObjectName("card"); c = QVBoxLayout(card); c.addWidget(QLabel(label)); m = QLabel(value); m.setObjectName("metric"); c.addWidget(m); cards.addWidget(card)
             self.metrics.append(m)
         content.addLayout(cards)
@@ -181,7 +206,128 @@ class MainWindow(QMainWindow):
         dialog.setInformativeText(row["content"])
         if row["original_path"]:
             dialog.setDetailedText(str(self.data / row["original_path"]))
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        analyze = dialog.addButton("GPT 분석", QMessageBox.ButtonRole.ActionRole)
+        analyze.setEnabled(bool(row["content"].strip()) and self.analysis_job is None)
+        saved = self.repo.get_analysis(row["id"])
+        result_button = None
+        if saved:
+            result_button = dialog.addButton("저장된 분석 보기", QMessageBox.ButtonRole.ActionRole)
         dialog.exec()
+        clicked = dialog.clickedButton()
+        if clicked == analyze:
+            self.start_analysis(row)
+        elif result_button is not None and clicked == result_button:
+            self.show_analysis(saved)
+
+    def configure_api_key(self):
+        try:
+            vault = credentials()
+            has_key = bool(vault.get_password(SERVICE, ACCOUNT))
+        except Exception:
+            QMessageBox.warning(self, "API 키 설정", "Windows 자격 증명 관리자에 접근할 수 없습니다.")
+            return
+        dialog = QDialog(self)
+        dialog.setWindowTitle("OpenAI API 키 설정")
+        form = QFormLayout(dialog)
+        form.addRow(QLabel("API 키가 저장되어 있습니다." if has_key else "저장된 API 키가 없습니다."))
+        entry = QLineEdit()
+        entry.setEchoMode(QLineEdit.EchoMode.Password)
+        form.addRow("새 API 키", entry)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(False)
+        entry.textChanged.connect(lambda value: buttons.button(
+            QDialogButtonBox.StandardButton.Save).setEnabled(bool(value.strip())))
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        if has_key:
+            remove = buttons.addButton("저장된 키 삭제", QDialogButtonBox.ButtonRole.ActionRole)
+            remove.clicked.connect(lambda: dialog.done(2))
+        form.addRow(buttons)
+        action = dialog.exec()
+        try:
+            if action == QDialog.DialogCode.Accepted:
+                vault.set_password(SERVICE, ACCOUNT, entry.text().strip())
+                self.status.setText("OpenAI API 키를 Windows 자격 증명 관리자에 저장했습니다.")
+            elif action == 2:
+                vault.delete_password(SERVICE, ACCOUNT)
+                self.status.setText("저장된 OpenAI API 키를 삭제했습니다.")
+        except Exception:
+            QMessageBox.warning(self, "API 키 설정", "API 키 설정을 변경할 수 없습니다.")
+        finally:
+            entry.clear()
+
+    def start_analysis(self, row):
+        if self.analysis_job is not None or not row["content"].strip():
+            return
+        confirmation = QMessageBox(self)
+        confirmation.setWindowTitle("OpenAI 전송 확인")
+        confirmation.setTextFormat(Qt.TextFormat.PlainText)
+        confirmation.setText(
+            f'“{row["title"]}”의 제목과 본문({len(row["content"]):,}자)을 OpenAI에 전송합니다.\n'
+            "첨부파일은 제외됩니다. API 사용료가 발생할 수 있습니다."
+        )
+        confirmation.setDetailedText(f'{row["title"]}\n\n{row["content"]}')
+        confirmation.setStandardButtons(QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel)
+        confirmation.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if confirmation.exec() != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            has_key = bool(credentials().get_password(SERVICE, ACCOUNT))
+        except Exception:
+            has_key = False
+        if not has_key:
+            QMessageBox.warning(self, "GPT 분석", "OpenAI API 키 설정에서 키를 등록한 뒤 다시 실행하세요.")
+            return
+        job = AnalysisJob(row, self)
+        self.analysis_job = job
+        job.succeeded.connect(self.save_analysis)
+        job.failed.connect(self.analysis_failed)
+        job.finished.connect(self.analysis_finished)
+        self.status.setText("GPT 분석 중…")
+        job.start()
+
+    def analysis_failed(self, message):
+        self.status.setText("GPT 분석 실패")
+        QMessageBox.warning(self, "GPT 분석", message)
+
+    def analysis_finished(self):
+        self.analysis_job.deleteLater()
+        self.analysis_job = None
+
+    def save_analysis(self, item_id, result):
+        try:
+            self.repo.save_analysis(item_id, result)
+        except sqlite3.Error:
+            self.status.setText("GPT 분석 결과 저장 실패")
+            QMessageBox.warning(self, "GPT 분석", "결과를 로컬 DB에 저장하지 못했습니다.")
+        else:
+            self.status.setText("GPT 분석 결과를 저장했습니다.")
+        self.show_analysis(result)
+
+    def show_analysis(self, result):
+        data = AnalysisResult.model_validate_json(result)
+        dialog = QDialog(self)
+        dialog.setWindowTitle("GPT 분석 결과 · 검토 필요")
+        dialog.resize(620, 440)
+        layout = QVBoxLayout(dialog)
+        text = QPlainTextEdit()
+        text.setReadOnly(True)
+        evidence = "\n".join(data.evidence) or "없음"
+        review = "\n".join(data.needs_review) or "없음"
+        text.setPlainText(
+            f"분류: {data.category}\n모델 신뢰도: {data.confidence}/100\n\n"
+            f"요약\n{data.summary}\n\n원문 근거\n{evidence}\n\n확인 필요\n{review}"
+        )
+        layout.addWidget(text)
+        dialog.exec()
+
+    def closeEvent(self, event):
+        if self.analysis_job is not None:
+            self.status.setText("GPT 분석이 끝난 뒤 창을 닫을 수 있습니다.")
+            event.ignore()
+        else:
+            super().closeEvent(event)
 
     def add_item(self):
         dialog = QDialog(self)
