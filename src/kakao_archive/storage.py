@@ -45,8 +45,8 @@ class ArchiveRepository:
             )
             return int(cursor.lastrowid)
 
-    def import_attachment(self, source: Path) -> bool:
-        folder = self.path.parent / "originals" / uuid4().hex
+    def import_attachment(self, source: Path, originals: Path | None = None) -> bool:
+        folder = (originals or self.path.parent / "originals").resolve() / uuid4().hex
         folder.mkdir(parents=True)
         copy = folder / source.name
         keep = False
@@ -59,7 +59,7 @@ class ArchiveRepository:
                     """INSERT INTO archive_items
                     (source,title,content,evidence_status,original_path,source_fingerprint)
                     VALUES (?,?,?,?,?,?) ON CONFLICT(source_fingerprint) DO NOTHING""",
-                    ("download", source.name, "", "needs_review", str(copy.relative_to(self.path.parent)), key),
+                    ("download", source.name, "", "needs_review", str(copy), key),
                 )
             keep = result.rowcount == 1
             return keep

@@ -48,11 +48,13 @@ class MainWindow(QMainWindow):
         self.data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
         self.repo = ArchiveRepository(self.data / "archive.db")
         self.settings = QSettings("WorkArchive", "Appearance")
+        self.default_originals = self.data / "originals"
         root = QWidget(); layout = QHBoxLayout(root); layout.setContentsMargins(0,0,0,0); layout.setSpacing(0)
         sidebar = QFrame(); sidebar.setObjectName("sidebar"); sidebar.setFixedWidth(220)
         nav = QVBoxLayout(sidebar); brand = QLabel("WORK ARCHIVE"); brand.setObjectName("brand"); nav.addWidget(brand)
         for label, action in (("직접 추가", self.add_item), ("받은 파일 가져오기", self.import_files),
                               ("지정 폴더 확인", self.scan_inbox), ("가져올 폴더 설정", self.choose_inbox),
+                              ("사진·첨부 저장 위치", self.choose_storage),
                               ("화면 설정", self.appearance)):
             button = QPushButton(label)
             button.setObjectName("nav")
@@ -173,13 +175,12 @@ class MainWindow(QMainWindow):
             destination = None
             try:
                 if selected:
-                    folder = self.data / "originals" / uuid4().hex
+                    folder = self.originals / uuid4().hex
                     folder.mkdir(parents=True)
                     destination = folder / selected.name
                     shutil.copyfile(selected, destination)
-                relative = str(destination.relative_to(self.data)) if destination else None
                 self.repo.add(ArchiveItem("manual", title.text().strip(), content.toPlainText(),
-                                          EvidenceStatus(verdict.currentData()), relative))
+                                          EvidenceStatus(verdict.currentData()), str(destination) if destination else None))
             except Exception as exc:
                 if destination:
                     destination.unlink(missing_ok=True)
@@ -196,6 +197,31 @@ class MainWindow(QMainWindow):
         form.addRow(buttons)
         if dialog.exec():
             self.refresh()
+
+    @property
+    def originals(self):
+        configured = self.settings.value("originals", "", type=str)
+        return Path(configured) if configured else self.default_originals
+
+    def choose_storage(self):
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("사진·첨부 저장 위치")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"현재 위치: {self.originals}\n이 설정은 앞으로 추가하는 파일에 적용됩니다.")
+        select = dialog.addButton("폴더 지정…", QMessageBox.ButtonRole.ActionRole)
+        reset = dialog.addButton("기본 위치 사용", QMessageBox.ButtonRole.ResetRole)
+        dialog.addButton(QMessageBox.StandardButton.Close)
+        dialog.exec()
+        if dialog.clickedButton() == select:
+            path = QFileDialog.getExistingDirectory(self, "사진·첨부 저장 폴더 선택", str(self.originals.parent))
+            if not path:
+                return
+            self.settings.setValue("originals", path)
+        elif dialog.clickedButton() == reset:
+            self.settings.remove("originals")
+        else:
+            return
+        self.status.setText(f"새 사진·첨부 저장 위치: {self.originals}")
 
     def import_files(self):
         filenames, _ = QFileDialog.getOpenFileNames(self, "카카오톡에서 내려받은 파일 선택")
@@ -232,7 +258,7 @@ class MainWindow(QMainWindow):
         failures = []
         for path in filenames:
             try:
-                if self.repo.import_attachment(path):
+                if self.repo.import_attachment(path, self.originals):
                     added += 1
                 else:
                     duplicates += 1
