@@ -2,10 +2,18 @@ import sqlite3
 import hashlib
 import shutil
 from contextlib import closing
+from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
 from .models import ArchiveItem
+
+
+def new_attachment_folder(originals: Path) -> Path:
+    today = date.today()
+    folder = originals.resolve() / f"{today.year:04d}" / f"{today.month:02d}" / uuid4().hex
+    folder.mkdir(parents=True)
+    return folder
 
 
 SCHEMA = """
@@ -81,8 +89,7 @@ class ArchiveRepository:
 
     def import_attachment_record(self, source: Path, originals: Path | None = None, *,
                                  expected=None, created_at=None, return_existing=False):
-        folder = (originals or self.path.parent / "originals").resolve() / uuid4().hex
-        folder.mkdir(parents=True)
+        folder = new_attachment_folder(originals or self.path.parent / "originals")
         copy = folder / source.name
         keep = False
         try:

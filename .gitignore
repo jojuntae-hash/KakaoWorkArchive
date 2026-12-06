@@ -4,6 +4,7 @@ __pycache__/
 data/
 originals/
 photos/
+photo/
 attachments/
 backups/
 *.db

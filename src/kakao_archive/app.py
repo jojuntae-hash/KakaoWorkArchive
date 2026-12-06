@@ -3,10 +3,10 @@ import shutil
 import sqlite3
 import json
 from collections import deque
+from contextlib import suppress
 from datetime import date, datetime, timezone
 from html import escape
 from pathlib import Path
-from uuid import uuid4
 from zipfile import BadZipFile
 
 from PySide6.QtCore import QSize, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
@@ -22,7 +22,7 @@ from PySide6.QtWidgets import QScrollArea, QToolButton
 
 from .kakao_probe import expand_drawer_selection, probe
 from .models import ArchiveItem, EvidenceStatus
-from .storage import ArchiveRepository
+from .storage import ArchiveRepository, new_attachment_folder
 from .analysis import ACCOUNT, PROVIDERS, SERVICE, AnalysisResult, analyze_photo, analyze_text, credentials, failure_message
 from .photo_inbox import PHOTO_TYPES, PhotoInbox, dated_kakao_photos
 from .photo_coverage import photo_coverage_by_minute
@@ -224,7 +224,6 @@ class MainWindow(QMainWindow):
         self.restore_chat_repeat()
         self.photos_only = False
         self.photo_page = 0
-        self.default_originals = self.archive_root / "originals"
         root = QWidget()
         root.setObjectName("archiveRoot")
         layout = QHBoxLayout(root)
@@ -907,15 +906,16 @@ class MainWindow(QMainWindow):
             destination = None
             try:
                 if selected:
-                    folder = self.originals / uuid4().hex
-                    folder.mkdir(parents=True)
+                    folder = new_attachment_folder(self.originals)
                     destination = folder / selected.name
                     shutil.copyfile(selected, destination)
                 self.repo.add(ArchiveItem("manual", title.text().strip(), content.toPlainText(),
                                           EvidenceStatus(verdict.currentData()), str(destination) if destination else None))
             except Exception as exc:
                 if destination:
-                    destination.unlink(missing_ok=True)
+                    with suppress(OSError):
+                        destination.unlink(missing_ok=True)
+                        destination.parent.rmdir()
                 QMessageBox.warning(dialog, "저장 실패", str(exc))
                 return
             dialog.accept()
@@ -933,7 +933,13 @@ class MainWindow(QMainWindow):
     @property
     def originals(self):
         configured = self.settings.value(self.originals_setting, "", type=str)
-        return Path(configured) if configured else self.default_originals
+        if configured:
+            return Path(configured)
+        if self.archive_root != self.data:
+            return self.archive_root / "originals"
+        if getattr(sys, "frozen", False):
+            return Path(sys.executable).resolve().parent / "photo"
+        return self.data / "photo"
 
     @property
     def originals_setting(self):
@@ -1506,7 +1512,6 @@ class MainWindow(QMainWindow):
         self.queue_settings = self.archive_queue_settings(path)
         self.restore_chat_repeat()
         self.archive_label.setText("기본 보관함" if path == self.data else "복원 보관함")
-        self.default_originals = path / "originals"
         self.settings.setValue("restored_archive", "" if path == self.data else path.name)
         self.settings.sync()
         self.photo_page = 0
