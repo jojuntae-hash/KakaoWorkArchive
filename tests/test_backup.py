@@ -1,3 +1,5 @@
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -30,3 +32,18 @@ def test_backup_restores_external_attachment_tags_and_analysis(tmp_path):
     with pytest.raises(ValueError, match="예상하지 않은"):
         restore_backup(backup, tmp_path / "restored")
     assert not (tmp_path / "invalid.txt").exists()
+
+
+def test_restore_rejects_noninteger_archive_id(tmp_path):
+    database = tmp_path / "invalid.db"
+    with closing(sqlite3.connect(database)) as db, db:
+        db.execute("CREATE TABLE archive_items (id, original_path)")
+        db.execute("INSERT INTO archive_items VALUES (?, ?)", ("invalid", "originals/invalid/photo.jpg"))
+    backup = tmp_path / "invalid.zip"
+    with ZipFile(backup, "w") as bundle:
+        bundle.writestr("backup.json", '{"format":1}')
+        bundle.write(database, "archive.db")
+        bundle.writestr("originals/invalid/photo.jpg", "fixture")
+    with pytest.raises(ValueError, match="자료 번호"):
+        restore_backup(backup, tmp_path / "restored")
+    assert not list((tmp_path / "restored").iterdir())

@@ -64,12 +64,15 @@ def restore_backup(source, destination):
             rows = db.execute("SELECT id, original_path FROM archive_items WHERE original_path IS NOT NULL").fetchall()
             expected = {MANIFEST, DATABASE}
             for item_id, member in rows:
+                if type(item_id) is not int or item_id < 1:
+                    raise ValueError("백업 자료 번호가 올바르지 않습니다.")
                 prefix = f"originals/{item_id}/"
                 if not isinstance(member, str) or not member.startswith(prefix) or member not in names:
                     raise ValueError("백업에서 첨부 원본을 찾지 못했습니다.")
                 name = member.removeprefix(prefix)
                 windows = PureWindowsPath(name)
-                if not name or name in (".", "..") or windows.name != name or windows.is_reserved() or ":" in name:
+                if (not name or name.endswith((".", " ")) or windows.name != name
+                        or windows.is_reserved() or any(char in name for char in '\\/:*?"<>|\x00')):
                     raise ValueError("백업에 지원되지 않는 첨부 파일 이름이 있습니다.")
                 expected.add(member)
                 output = stage / "originals" / str(item_id) / name
