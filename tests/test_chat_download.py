@@ -19,7 +19,7 @@ def test_repeat_schedule_restores_and_waits_for_photo_jobs(tmp_path):
     started = []
     inactive = SimpleNamespace(isActive=lambda: False)
     host = SimpleNamespace(
-        settings=QSettings(path, QSettings.Format.IniFormat),
+        queue_settings=QSettings(path, QSettings.Format.IniFormat),
         chat_repeat_timer=SimpleNamespace(stop=lambda: None, start=started.append),
         chat_capture_timer=inactive, viewer_timer=inactive, drawer_timer=inactive,
         chat_capture_job=None, viewer_job=object(), analysis_job=None, chat_batch=None,

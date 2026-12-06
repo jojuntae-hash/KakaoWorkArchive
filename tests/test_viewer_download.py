@@ -13,7 +13,7 @@ def test_viewer_partial_progress_updates_analysis_queue(tmp_path):
 
     path = str(tmp_path / "archive.ini")
     settings = QSettings(path, QSettings.Format.IniFormat)
-    archive = SimpleNamespace(settings=settings, viewer_scope_key="range",
+    archive = SimpleNamespace(queue_settings=settings, viewer_scope_key="range",
                               viewer_archived_ids={11: None})
     MainWindow.record_viewer_photo(archive, 11, "2026-12-05")
     MainWindow.record_viewer_photo(archive, 12, "2026-12-04")
@@ -41,7 +41,7 @@ def test_resume_uses_saved_day_and_keeps_original_scope(tmp_path, monkeypatch):
         settings.setValue(key, value)
     timer = SimpleNamespace(isActive=lambda: False, start=lambda _: None)
     window = SimpleNamespace(
-        settings=settings, viewer_timer=timer, drawer_timer=timer, viewer_job=None,
+        settings=settings, queue_settings=settings, viewer_timer=timer, drawer_timer=timer, viewer_job=None,
         chat_capture_timer=timer, chat_capture_job=None,
         analysis_job=None, chat_batch=None, status=SimpleNamespace(setText=lambda _: None),
     )

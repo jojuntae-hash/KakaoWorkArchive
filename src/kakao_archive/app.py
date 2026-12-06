@@ -3,10 +3,11 @@ import shutil
 import sqlite3
 import json
 from collections import deque
-from datetime import date, timezone
+from datetime import date, datetime, timezone
 from html import escape
 from pathlib import Path
 from uuid import uuid4
+from zipfile import BadZipFile
 
 from PySide6.QtCore import QSize, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QImageReader, QKeySequence, QPixmap, QShortcut
@@ -17,6 +18,7 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout,
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit,
                                QSpinBox, QAbstractItemView, QStackedWidget, QHeaderView, QSizePolicy, QSplitter)
+from PySide6.QtWidgets import QScrollArea, QToolButton
 
 from .kakao_probe import expand_drawer_selection, probe
 from .models import ArchiveItem, EvidenceStatus
@@ -26,6 +28,7 @@ from .photo_inbox import PHOTO_TYPES, PhotoInbox, dated_kakao_photos
 from .photo_coverage import photo_coverage_by_minute
 from .chat_export import KST, import_chat_export, pending_chat_analysis, read_chat_export
 from .chat_download import download_chat_export
+from .backup import restore_backup, write_backup
 from .viewer_download import download_viewer_range
 
 
@@ -40,7 +43,9 @@ QComboBox QAbstractItemView::item { color:#243746; padding:6px 8px; }
 QComboBox QAbstractItemView::item:selected { background:#DCE8F0; color:#172338; }
 QWidget#archiveRoot { background:#F4F8FA; }
 QLabel#sectionCount, QLabel#detailMeta { color:#52647A; }
-QLabel#navGroup { color:#AAB9D2; padding:8px 12px 1px; font-weight:600; }
+QToolButton#navGroup { color:#AAB9D2; padding:8px 9px; font-weight:700; text-align:left; border:0; }
+QToolButton#navGroup:hover { background:#20495B; color:white; border-radius:6px; }
+QScrollArea#navScroll, QWidget#navContent { background:transparent; border:0; }
 QFrame#workspacePanel { background:white; border:1px solid #DFE7ED; border-radius:12px; }
 QLabel#panelHeading { color:#172338; font-weight:700; }
 QLabel#photoPreview { color:#42586A; background:#F1F4FA; border:1px solid #DFE7ED; border-radius:7px; padding:4px; }
@@ -188,8 +193,15 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("WORK ARCHIVE | 카카오톡 업무자료")
         self.resize(1240, 780)
         self.data = Path(QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation))
-        self.repo = ArchiveRepository(self.data / "archive.db")
         self.settings = QSettings("WorkArchive", "Appearance")
+        self.archive_root = self.data
+        workspace = self.settings.value("restored_archive", "", type=str)
+        if len(workspace) == 32 and all(char in "0123456789abcdef" for char in workspace):
+            candidate = self.data / "restored" / workspace
+            if (candidate / "archive.db").is_file():
+                self.archive_root = candidate
+        self.repo = ArchiveRepository(self.archive_root / "archive.db")
+        self.queue_settings = self.archive_queue_settings(self.archive_root)
         self.analysis_job = None
         self.chat_batch = None
         self.photo_inbox = None
@@ -212,7 +224,7 @@ class MainWindow(QMainWindow):
         self.restore_chat_repeat()
         self.photos_only = False
         self.photo_page = 0
-        self.default_originals = self.data / "originals"
+        self.default_originals = self.archive_root / "originals"
         root = QWidget()
         root.setObjectName("archiveRoot")
         layout = QHBoxLayout(root)
@@ -221,10 +233,22 @@ class MainWindow(QMainWindow):
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
         self.sidebar = sidebar
-        nav = QVBoxLayout(sidebar)
+        sidebar_layout = QVBoxLayout(sidebar)
+        sidebar_layout.setContentsMargins(0, 0, 0, 0)
         brand = QLabel("WORK ARCHIVE")
         brand.setObjectName("brand")
-        nav.addWidget(brand)
+        sidebar_layout.addWidget(brand)
+        scroller = QScrollArea()
+        scroller.setObjectName("navScroll")
+        scroller.setWidgetResizable(True)
+        scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        navigation = QWidget()
+        navigation.setObjectName("navContent")
+        scroller.setWidget(navigation)
+        sidebar_layout.addWidget(scroller, 1)
+        nav = QVBoxLayout(navigation)
+        nav.setContentsMargins(8, 0, 8, 8)
+        nav.setSpacing(3)
         views = QButtonGroup(self)
         self.view_buttons = {}
         for label, photos in (("전체 자료", False), ("사진 자료", True)):
@@ -237,25 +261,45 @@ class MainWindow(QMainWindow):
             button.clicked.connect(lambda checked, mode=photos: self.set_photo_view(mode))
             nav.addWidget(button)
         for group, actions in (
-            ("자료", (("채팅방 대화 수집 (실험)", self.prepare_chat_capture),
-                      ("대화 TXT 가져오기", self.import_chat), ("날짜별 대화 분석", self.toggle_chat_batch),
-                      ("날짜별 사진 보관·분석", self.toggle_photo_batch),
-                      ("채팅방 날짜별 다운로드 (실험)", self.prepare_viewer_download),
-                      ("마지막 사진 보관 이어받기", self.resume_photo_archive),
-                      ("마지막 사진 분석 이어받기", self.resume_photo_batch),
+            ("수집", (("채팅방 대화 수집 (실험)", self.prepare_chat_capture),
+                      ("대화 TXT 가져오기", self.import_chat),
+                      ("날짜별 사진 다운로드 (실험)", self.prepare_viewer_download),
                       ("사진 수집 현황", self.show_photo_coverage),
-                      ("서랍 연속 선택·저장 (실험)", self.prepare_drawer_selection),
-                      ("지정 폴더 확인", self.scan_inbox),
+                      ("서랍 선택·저장 (실험)", self.prepare_drawer_selection),
+                      ("지정 폴더 확인", self.scan_inbox))),
+            ("분석", (("날짜별 대화 분석", self.toggle_chat_batch),
+                      ("사진 보관·분석", self.toggle_photo_batch),
+                      ("사진 보관 이어받기", self.resume_photo_archive),
+                      ("사진 분석 이어받기", self.resume_photo_batch),
                       ("사진 폴더 자동 처리", self.toggle_photo_inbox))),
+            ("백업 및 복원", (("백업 만들기", self.export_archive_backup),
+                            ("백업 복원", self.restore_archive_backup),
+                            ("복원한 보관함 열기", self.open_restored_archive),
+                            ("기본 보관함 열기", self.open_default_archive))),
             ("설정", (("가져올 폴더 설정", self.choose_inbox),
                     ("사진·첨부 저장 위치", self.choose_storage),
                     ("AI API 키 설정", self.configure_api_key),
                     ("화면 설정", self.appearance),
                     ("카카오톡 연결 진단", self.run_probe))),
         ):
-            caption = QLabel(group)
+            caption = QToolButton()
+            caption.setText(group)
+            caption.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            caption.setArrowType(Qt.ArrowType.RightArrow)
+            caption.setCheckable(True)
+            caption.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             caption.setObjectName("navGroup")
             nav.addWidget(caption)
+            children = QWidget()
+            children.setVisible(False)
+            actions_layout = QVBoxLayout(children)
+            actions_layout.setContentsMargins(12, 0, 0, 3)
+            actions_layout.setSpacing(2)
+            caption.toggled.connect(children.setVisible)
+            caption.toggled.connect(lambda opened, control=caption: control.setArrowType(
+                Qt.ArrowType.DownArrow if opened else Qt.ArrowType.RightArrow
+            ))
+            nav.addWidget(children)
             for label, action in actions:
                 button = QPushButton(label)
                 if action == self.toggle_photo_inbox:
@@ -266,7 +310,8 @@ class MainWindow(QMainWindow):
                     self.photo_batch_button = button
                 button.setObjectName("nav")
                 button.clicked.connect(action)
-                nav.addWidget(button)
+                actions_layout.addWidget(button)
+            caption.setChecked(group == "수집")
         nav.addStretch()
         layout.addWidget(sidebar)
         body = QWidget()
@@ -278,6 +323,9 @@ class MainWindow(QMainWindow):
         self.heading = QLabel("업무자료")
         self.heading.setObjectName("heading")
         top.addWidget(self.heading)
+        self.archive_label = QLabel("기본 보관함" if self.archive_root == self.data else "복원 보관함")
+        self.archive_label.setObjectName("detailMeta")
+        top.addWidget(self.archive_label)
         top.addStretch()
         for label, style, action in (("받은 파일 가져오기", "secondary", self.import_files),
                                      ("자료 추가", "primary", self.add_item)):
@@ -454,13 +502,13 @@ class MainWindow(QMainWindow):
         QLabel#brand {{ color:{nav_text}; font-size:{17 * self.scale / 100:.1f}px; }}
         QLabel#heading {{ font-size:{24 * self.scale / 100:.1f}px; }}
         QLabel#panelHeading {{ font-size:{20 * self.scale / 100:.1f}px; }}
-        QLabel#navGroup {{ color:{"#293238" if self.theme == "COLOR BLOCK" else "#AAB9D2"}; }}
-        QPushButton#nav {{ color:{nav_text}; padding:{11 * self.scale / 100:.1f}px 12px; }}
+        QToolButton#navGroup {{ color:{"#293238" if self.theme == "COLOR BLOCK" else "#AAB9D2"}; }}
+        QPushButton#nav {{ color:{nav_text}; padding:{8 * self.scale / 100:.1f}px 9px; }}
         QPushButton#nav:hover {{ color:white; }}
         """
         QApplication.instance().setStyleSheet(style)
-        self.sidebar.setFixedWidth(round(192 * max(1, self.scale / 110)))
-        self.table.verticalHeader().setDefaultSectionSize(round(42 * self.scale / 100))
+        self.sidebar.setFixedWidth(round(248 * max(1, self.scale / 100)))
+        self.table.verticalHeader().setDefaultSectionSize(round(34 * self.scale / 100))
 
     def appearance(self):
         dialog = QDialog(self)
@@ -884,8 +932,12 @@ class MainWindow(QMainWindow):
 
     @property
     def originals(self):
-        configured = self.settings.value("originals", "", type=str)
+        configured = self.settings.value(self.originals_setting, "", type=str)
         return Path(configured) if configured else self.default_originals
+
+    @property
+    def originals_setting(self):
+        return "originals" if self.archive_root == self.data else f"originals_{self.archive_root.name}"
 
     def choose_storage(self):
         dialog = QMessageBox(self)
@@ -900,9 +952,9 @@ class MainWindow(QMainWindow):
             path = QFileDialog.getExistingDirectory(self, "사진·첨부 저장 폴더 선택", str(self.originals.parent))
             if not path:
                 return
-            self.settings.setValue("originals", path)
+            self.settings.setValue(self.originals_setting, path)
         elif dialog.clickedButton() == reset:
-            self.settings.remove("originals")
+            self.settings.remove(self.originals_setting)
         else:
             return
         self.status.setText(f"새 사진·첨부 저장 위치: {self.originals}")
@@ -1142,8 +1194,8 @@ class MainWindow(QMainWindow):
                 unavailable += 1
         self.refresh()
         self.status.setText(f"사진 확보 {len(photos) - unavailable}건 · 읽기 실패 {unavailable}건 · 미분석 {len(pending)}건")
-        self.settings.setValue("photo_batch_pending_ids", json.dumps(list(pending)))
-        self.settings.sync()
+        self.queue_settings.setValue("photo_batch_pending_ids", json.dumps(list(pending)))
+        self.queue_settings.sync()
         if pending and offer_analysis:
             self.confirm_photo_batch(list(pending.values()), f"{start} ~ {end} 기간")
 
@@ -1152,7 +1204,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "사진 분석 이어받기", "진행 중인 분석이 끝난 뒤 다시 실행하세요.")
             return
         try:
-            ids = json.loads(self.settings.value("photo_batch_pending_ids", "[]", type=str))
+            ids = json.loads(self.queue_settings.value("photo_batch_pending_ids", "[]", type=str))
             if not isinstance(ids, list) or any(type(item_id) is not int for item_id in ids):
                 raise ValueError
             rows = self.repo.pending_photo_records(dict.fromkeys(ids))
@@ -1379,6 +1431,87 @@ class MainWindow(QMainWindow):
         if failures:
             QMessageBox.warning(self, "파일 가져오기 오류", "\n".join(failures))
 
+    def archive_available(self):
+        busy = (self.analysis_job is not None or self.chat_batch is not None
+                or self.viewer_job is not None or self.chat_capture_job is not None
+                or self.photo_inbox is not None or self.viewer_timer.isActive()
+                or self.chat_capture_timer.isActive() or self.drawer_timer.isActive())
+        if busy:
+            self.status.setText("진행 중인 수집 또는 분석을 마친 뒤 보관함 작업을 실행하세요.")
+        return not busy
+
+    def export_archive_backup(self):
+        if not self.archive_available():
+            return
+        filename, _ = QFileDialog.getSaveFileName(
+            self, "보관함 백업 저장", f"KakaoWorkArchive-{date.today()}.zip", "보관함 백업 (*.zip)",
+        )
+        if not filename:
+            return
+        try:
+            write_backup(self.repo, self.archive_root, Path(filename))
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            QMessageBox.warning(self, "백업 만들기", str(exc))
+            return
+        self.status.setText("대화·사진·태그·분석 결과를 백업했습니다.")
+
+    def restore_archive_backup(self):
+        if not self.archive_available():
+            return
+        filename, _ = QFileDialog.getOpenFileName(self, "보관함 백업 선택", "", "보관함 백업 (*.zip)")
+        if not filename:
+            return
+        try:
+            restored = restore_backup(Path(filename), self.data / "restored")
+            self.switch_archive(restored)
+        except (OSError, ValueError, sqlite3.Error, BadZipFile) as exc:
+            QMessageBox.warning(self, "백업 복원", str(exc))
+            return
+        self.status.setText("백업을 별도 보관함으로 열었습니다.")
+
+    def open_default_archive(self):
+        if self.archive_available():
+            self.switch_archive(self.data)
+            self.status.setText("기본 보관함을 열었습니다.")
+
+    def open_restored_archive(self):
+        if not self.archive_available():
+            return
+        folders = sorted((self.data / "restored").glob("*/archive.db"),
+                         key=lambda path: path.stat().st_mtime, reverse=True)
+        if not folders:
+            self.status.setText("복원한 보관함이 없습니다.")
+            return
+        choices = {
+            f"{datetime.fromtimestamp(path.stat().st_mtime):%Y-%m-%d %H:%M} · {path.parent.name[:8]}": path.parent
+            for path in folders
+        }
+        choice, accepted = QInputDialog.getItem(self, "복원 보관함 열기", "보관함", list(choices), 0, False)
+        if accepted:
+            try:
+                self.switch_archive(choices[choice])
+            except (OSError, sqlite3.Error) as exc:
+                QMessageBox.warning(self, "복원 보관함 열기", str(exc))
+
+    def archive_queue_settings(self, path):
+        if path == self.data:
+            return self.settings
+        return QSettings(str(path / "work-queue.ini"), QSettings.Format.IniFormat)
+
+    def switch_archive(self, path):
+        repo = ArchiveRepository(path / "archive.db")
+        self.chat_repeat_timer.stop()
+        self.repo = repo
+        self.archive_root = path
+        self.queue_settings = self.archive_queue_settings(path)
+        self.restore_chat_repeat()
+        self.archive_label.setText("기본 보관함" if path == self.data else "복원 보관함")
+        self.default_originals = path / "originals"
+        self.settings.setValue("restored_archive", "" if path == self.data else path.name)
+        self.settings.sync()
+        self.photo_page = 0
+        self.refresh()
+
     def run_probe(self):
         result = probe()
         self.status.setText(result.detail)
@@ -1428,8 +1561,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "카카오톡 대화 수집", "채팅방 이름과 날짜 범위를 확인하세요.")
             return
         self.chat_capture_scope = name, start, end
-        self.settings.setValue("chat_repeat", json.dumps([name, start.isoformat(), end.isoformat(), repeat.value()]))
-        self.settings.sync()
+        self.queue_settings.setValue("chat_repeat", json.dumps([name, start.isoformat(), end.isoformat(), repeat.value()]))
+        self.queue_settings.sync()
         self.restore_chat_repeat()
         self.status.setText("5초 뒤 대상 채팅방의 대화를 수집합니다.")
         self.chat_capture_timer.start(5000)
@@ -1437,7 +1570,7 @@ class MainWindow(QMainWindow):
     def restore_chat_repeat(self):
         self.chat_repeat_timer.stop()
         try:
-            room, first, last, minutes = json.loads(self.settings.value("chat_repeat", "[]", type=str))
+            room, first, last, minutes = json.loads(self.queue_settings.value("chat_repeat", "[]", type=str))
             if not isinstance(room, str) or not room or type(minutes) is not int or not 1 <= minutes <= 1440:
                 return
             start, end = date.fromisoformat(first), date.fromisoformat(last)
@@ -1502,7 +1635,7 @@ class MainWindow(QMainWindow):
         buttons.button(QDialogButtonBox.StandardButton.Ok).setText("전체 기간 시작")
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText("취소")
         resume = buttons.addButton("마지막 날짜부터 이어받기", QDialogButtonBox.ButtonRole.ActionRole)
-        resume.setEnabled(bool(self.settings.value("viewer_saved_date", "", type=str)))
+        resume.setEnabled(bool(self.queue_settings.value("viewer_saved_date", "", type=str)))
         resume.clicked.connect(lambda: dialog.done(2))
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
@@ -1522,9 +1655,9 @@ class MainWindow(QMainWindow):
         download_end = end
         if result == 2:
             try:
-                if self.settings.value("viewer_saved_scope", "", type=str) != scope_key:
+                if self.queue_settings.value("viewer_saved_scope", "", type=str) != scope_key:
                     raise ValueError
-                download_end = date.fromisoformat(self.settings.value("viewer_saved_date", "", type=str))
+                download_end = date.fromisoformat(self.queue_settings.value("viewer_saved_date", "", type=str))
                 if not start <= download_end <= end:
                     raise ValueError
             except ValueError:
@@ -1541,9 +1674,9 @@ class MainWindow(QMainWindow):
 
     def start_viewer_download(self):
         self.viewer_archived_ids = {}
-        if self.settings.value("viewer_saved_scope", "", type=str) == self.viewer_scope_key:
+        if self.queue_settings.value("viewer_saved_scope", "", type=str) == self.viewer_scope_key:
             try:
-                saved = json.loads(self.settings.value("viewer_saved_ids", "[]", type=str))
+                saved = json.loads(self.queue_settings.value("viewer_saved_ids", "[]", type=str))
                 if isinstance(saved, list):
                     self.viewer_archived_ids = dict.fromkeys(item for item in saved if type(item) is int)
             except ValueError:
@@ -1558,11 +1691,11 @@ class MainWindow(QMainWindow):
     def record_viewer_photo(self, item_id, day):
         self.viewer_archived_ids[item_id] = None
         saved = json.dumps(list(self.viewer_archived_ids))
-        self.settings.setValue("viewer_saved_scope", self.viewer_scope_key)
-        self.settings.setValue("viewer_saved_date", day)
-        self.settings.setValue("viewer_saved_ids", saved)
-        self.settings.setValue("photo_batch_pending_ids", saved)
-        self.settings.sync()
+        self.queue_settings.setValue("viewer_saved_scope", self.viewer_scope_key)
+        self.queue_settings.setValue("viewer_saved_date", day)
+        self.queue_settings.setValue("viewer_saved_ids", saved)
+        self.queue_settings.setValue("photo_batch_pending_ids", saved)
+        self.queue_settings.sync()
 
     def report_viewer_download(self, message, ids):
         if ids:
