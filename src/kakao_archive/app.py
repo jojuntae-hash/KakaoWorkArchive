@@ -10,7 +10,7 @@ from pathlib import Path
 from zipfile import BadZipFile
 
 from PySide6.QtCore import QSize, QSettings, QStandardPaths, Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QImageReader, QKeySequence, QPixmap, QShortcut
+from PySide6.QtGui import QIcon, QImageReader, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout,
                                QHBoxLayout, QLabel, QMainWindow, QPushButton,
                                QRadioButton, QTableWidget, QTableWidgetItem,
@@ -18,15 +18,15 @@ from PySide6.QtWidgets import (QApplication, QButtonGroup, QFrame, QGridLayout,
 from PySide6.QtWidgets import (QComboBox, QDialog, QDialogButtonBox, QFileDialog,
                                QFormLayout, QInputDialog, QLineEdit, QMessageBox, QPlainTextEdit,
                                QSpinBox, QAbstractItemView, QStackedWidget, QHeaderView, QSizePolicy, QSplitter)
-from PySide6.QtWidgets import QScrollArea, QToolButton
+from PySide6.QtWidgets import QCheckBox, QListWidget, QListWidgetItem, QScrollArea, QToolButton
 
 from .kakao_probe import expand_drawer_selection, probe
 from .models import ArchiveItem, EvidenceStatus
 from .storage import ArchiveRepository, new_attachment_folder
-from .analysis import ACCOUNT, PROVIDERS, SERVICE, AnalysisResult, analyze_photo, analyze_text, credentials, failure_message
-from .photo_inbox import PHOTO_TYPES, PhotoInbox, dated_kakao_photos
+from .analysis import ACCOUNT, CATEGORIES, PROVIDERS, SERVICE, PhotoAnalysisResult, analyze_photo, analyze_text, credentials, failure_message
+from .photo_inbox import KAKAO_PHOTO_NAME, PHOTO_TYPES, PhotoInbox, dated_kakao_photos
 from .photo_coverage import photo_coverage_by_minute
-from .chat_export import KST, import_chat_export, pending_chat_analysis, read_chat_export
+from .chat_export import KST, MEDIA_MARKER, import_chat_export, pending_chat_analysis, read_chat_export
 from .chat_download import download_chat_export
 from .backup import restore_backup, write_backup
 from .viewer_download import download_viewer_range
@@ -79,6 +79,9 @@ QPushButton#secondary:hover { background:#EDF3F7; }
 QPushButton#secondary:disabled, QPushButton#primary:disabled { background:#E8ECF3; color:#52647A; }
 QTableWidget { background:white; color:#243746; selection-background-color:#DCE8F0; selection-color:#243746; border:1px solid #DFE7ED; border-radius:9px; gridline-color:#EDF2F5; }
 QTableWidget::item { padding:0 8px; }
+QListWidget#photoGallery { background:#F6F8FC; color:#344B5D; border:1px solid #DFE7ED; border-radius:8px; }
+QListWidget#photoGallery::item:selected { background:#DCE8F0; color:#172338; border-radius:5px; }
+QWidget#archiveWorkspace QLineEdit#dateFilter { padding:7px 5px; }
 QHeaderView::section { background:#EDF3F7; color:#344B5D; padding:9px; border:0; border-bottom:1px solid #DFE7ED; }
 """
 
@@ -97,7 +100,7 @@ class AnalysisJob(QThread):
     succeeded = Signal(int, str)
     failed = Signal(str)
 
-    def __init__(self, item, parent, provider=ACCOUNT, *, photo=None, automatic=False):
+    def __init__(self, item, parent, provider=ACCOUNT, *, photo=None, automatic=False, context=""):
         super().__init__(parent)
         self.item_id = item["id"]
         self.title = item["title"]
@@ -105,13 +108,14 @@ class AnalysisJob(QThread):
         self.provider = provider
         self.photo = photo
         self.automatic = automatic
+        self.context = context
 
     def run(self):
         try:
             key = credentials().get_password(SERVICE, self.provider)
             if not key:
                 raise ValueError("API 키가 없습니다.")
-            result = (analyze_photo(key, self.photo) if self.photo
+            result = (analyze_photo(key, self.photo, context=self.context) if self.photo
                       else analyze_text(key, self.title, self.content, self.provider))
         except Exception as exc:
             self.failed.emit(failure_message(exc, self.provider))
@@ -144,6 +148,9 @@ class ViewerDownloadJob(QThread):
             )
             if not item or not Path(item["original_path"]).is_file():
                 raise OSError("보관본을 확인하지 못했습니다.")
+            self.repo.link_photo_context(
+                item["id"], self.scope[0], sent.replace(tzinfo=KST).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+            )
             ids.add(item["id"])
             self.archived.emit(item["id"], sent.date().isoformat())
             self.progress.emit(len(ids))
@@ -223,6 +230,7 @@ class MainWindow(QMainWindow):
         self.chat_repeat_timer.timeout.connect(self.repeat_chat_capture)
         self.restore_chat_repeat()
         self.photos_only = False
+        self.archive_view = "all"
         self.photo_page = 0
         root = QWidget()
         root.setObjectName("archiveRoot")
@@ -259,6 +267,14 @@ class MainWindow(QMainWindow):
             self.view_buttons[photos] = button
             button.clicked.connect(lambda checked, mode=photos: self.set_photo_view(mode))
             nav.addWidget(button)
+        for label, mode in (("대화 자료", "chat"), ("분석 결과", "analysis")):
+            button = QPushButton(label)
+            button.setObjectName("nav")
+            button.setCheckable(True)
+            views.addButton(button)
+            self.view_buttons[mode] = button
+            button.clicked.connect(lambda checked, name=mode: self.set_archive_view(name))
+            nav.addWidget(button)
         for group, actions in (
             ("수집", (("채팅방 대화 수집 (실험)", self.prepare_chat_capture),
                       ("대화 TXT 가져오기", self.import_chat),
@@ -271,6 +287,7 @@ class MainWindow(QMainWindow):
                       ("사진 보관 이어받기", self.resume_photo_archive),
                       ("사진 분석 이어받기", self.resume_photo_batch),
                       ("사진 폴더 자동 처리", self.toggle_photo_inbox))),
+            ("태그 정리", (("기존 분석에서 태그 채우기", self.fill_photo_tags),)),
             ("백업 및 복원", (("백업 만들기", self.export_archive_backup),
                             ("백업 복원", self.restore_archive_backup),
                             ("복원한 보관함 열기", self.open_restored_archive),
@@ -342,7 +359,7 @@ class MainWindow(QMainWindow):
         listing_layout.setContentsMargins(12, 12, 12, 12)
         toolbar = QHBoxLayout()
         self.query = QLineEdit()
-        self.query.setPlaceholderText("제목 또는 본문 검색  (Ctrl+F)")
+        self.query.setPlaceholderText("제목·본문·분석·태그 검색")
         self.query.setClearButtonEnabled(True)
         self.query.setAccessibleName("자료 검색")
         toolbar.addWidget(self.query, 1)
@@ -357,18 +374,33 @@ class MainWindow(QMainWindow):
         self.result_count = QLabel()
         self.result_count.setObjectName("sectionCount")
         list_info.addWidget(self.result_count, 1)
+        self.date_filter = QLineEdit()
+        self.date_filter.setObjectName("dateFilter")
+        self.date_filter.setPlaceholderText("날짜  YYYY-MM-DD")
+        self.date_filter.setAccessibleName("한국 날짜 필터")
+        self.date_filter.setClearButtonEnabled(True)
+        self.date_filter.setFixedWidth(137)
+        list_info.addWidget(self.date_filter)
         self.tag_filter = QComboBox()
         self.tag_filter.setAccessibleName("사진 태그 필터")
         self.tag_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
-        self.tag_filter.setMinimumContentsLength(12)
+        self.tag_filter.setMinimumContentsLength(8)
         self.tag_filter.hide()
         list_info.addWidget(self.tag_filter)
+        self.gallery_toggle = QPushButton("썸네일")
+        self.gallery_toggle.setObjectName("secondary")
+        self.gallery_toggle.setCheckable(True)
+        self.gallery_toggle.setChecked(True)
+        self.gallery_toggle.toggled.connect(self.refresh)
+        self.gallery_toggle.hide()
+        list_info.addWidget(self.gallery_toggle)
         listing_layout.addLayout(list_info)
         self.search_timer = QTimer(self)
         self.search_timer.setSingleShot(True)
         self.search_timer.setInterval(180)
         self.search_timer.timeout.connect(self.reset_page)
         self.query.textChanged.connect(lambda: self.search_timer.start())
+        self.date_filter.textChanged.connect(lambda: self.search_timer.start())
         self.filter.currentIndexChanged.connect(self.reset_page)
         self.tag_filter.currentIndexChanged.connect(self.reset_page)
         QShortcut(QKeySequence.StandardKey.Find, self, activated=self.query.setFocus)
@@ -377,7 +409,7 @@ class MainWindow(QMainWindow):
         self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         self.table = QTableWidget(0, 3)
-        self.table.setHorizontalHeaderLabels(["제목", "판정", "등록일 (UTC)"])
+        self.table.setHorizontalHeaderLabels(["제목", "판정", "날짜 (한국)"])
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -390,6 +422,16 @@ class MainWindow(QMainWindow):
         self.table.currentCellChanged.connect(self.update_preview)
         self.records = QStackedWidget()
         self.records.addWidget(self.table)
+        self.gallery = QListWidget()
+        self.gallery.setObjectName("photoGallery")
+        self.gallery.setViewMode(QListWidget.ViewMode.IconMode)
+        self.gallery.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.gallery.setMovement(QListWidget.Movement.Static)
+        self.gallery.setIconSize(QSize(112, 84))
+        self.gallery.setGridSize(QSize(132, 116))
+        self.gallery.setWordWrap(False)
+        self.gallery.currentRowChanged.connect(self.update_preview)
+        self.records.addWidget(self.gallery)
         self.empty_state = QFrame()
         self.empty_state.setObjectName("emptyState")
         empty_layout = QVBoxLayout(self.empty_state)
@@ -471,6 +513,10 @@ class MainWindow(QMainWindow):
         self.photo_analysis_button.clicked.connect(self.analyze_selected_photo)
         tags.addWidget(self.photo_analysis_button)
         detail_layout.addLayout(tags)
+        self.photo_context_button = QPushButton("대화 연결")
+        self.photo_context_button.setObjectName("secondary")
+        self.photo_context_button.clicked.connect(self.link_selected_photo)
+        detail_layout.addWidget(self.photo_context_button)
         actions = QHBoxLayout()
         self.result_button = QPushButton("분석 결과")
         self.result_button.setObjectName("secondary")
@@ -573,9 +619,11 @@ class MainWindow(QMainWindow):
         query = self.query.text().strip()
         verdict = self.filter.currentData()
         tag = self.tag_filter.currentData() or ""
+        day = self.date_filter.text().strip()
         limit = PHOTO_PAGE_SIZE if self.photos_only else 200
         rows = self.repo.search(query, verdict, limit + 1, photos=self.photos_only,
-                                tag=tag if self.photos_only else "", offset=self.photo_page * limit)
+                                tag=tag if self.photos_only else "", offset=self.photo_page * limit,
+                                mode=self.archive_view, day=day)
         if not rows and self.photo_page:
             self.photo_page = 0
             self.refresh()
@@ -587,13 +635,14 @@ class MainWindow(QMainWindow):
         self.previous_page.setEnabled(self.photo_page > 0)
         self.next_page.setEnabled(len(rows) > limit)
         self.page_label.setText(f"{self.photo_page + 1} 페이지")
-        filtered = bool(query or verdict or (tag and self.photos_only))
+        filtered = bool(query or day or verdict or (tag and self.photos_only))
         self.empty_title.setText(("조건에 맞는 사진이 없습니다" if self.photos_only else
                                   "조건에 맞는 자료가 없습니다") if filtered else
                                  ("등록된 사진이 없습니다" if self.photos_only else "등록된 자료가 없습니다"))
         self.empty_action.setText("검색 조건 초기화" if filtered else
                                   ("받은 사진 가져오기" if self.photos_only else "첫 자료 추가"))
-        self.records.setCurrentWidget(self.table if self.rows else self.empty_state)
+        thumbnail_view = self.photos_only and self.gallery_toggle.isChecked()
+        self.records.setCurrentWidget((self.gallery if thumbnail_view else self.table) if self.rows else self.empty_state)
         self.table.blockSignals(True)
         self.table.clearContents()
         self.table.setRowCount(len(self.rows))
@@ -601,7 +650,8 @@ class MainWindow(QMainWindow):
         for index, row in enumerate(self.rows):
             if row["id"] == current_id:
                 selection = index
-            values = (row["title"], STATUS[EvidenceStatus(row["evidence_status"])], row["created_at"][:10])
+            values = (row["title"], STATUS[EvidenceStatus(row["evidence_status"])],
+                      self.local_archive_time(row["photo_sent_utc"] or row["created_at"])[:10])
             for column, value in enumerate(values):
                 cell = QTableWidgetItem(value)
                 cell.setToolTip(f"<span>{escape(value)}</span>")
@@ -609,11 +659,31 @@ class MainWindow(QMainWindow):
         if self.rows:
             self.table.setCurrentCell(selection, 0)
         self.table.blockSignals(False)
+        self.gallery.blockSignals(True)
+        self.gallery.clear()
+        if thumbnail_view:
+            for row in self.rows:
+                reader = QImageReader(str(self.data / row["original_path"]))
+                reader.setAutoTransform(True)
+                size = reader.size()
+                if size.isValid():
+                    reader.setScaledSize(size.scaled(self.gallery.iconSize(), Qt.AspectRatioMode.KeepAspectRatio))
+                preview = reader.read() if size.isValid() else None
+                card = QListWidgetItem(self.local_archive_time(row["photo_sent_utc"] or row["created_at"])[:10])
+                if preview is not None and not preview.isNull():
+                    card.setIcon(QIcon(QPixmap.fromImage(preview)))
+                card.setToolTip(f"<span>{escape(row['title'])}</span>")
+                self.gallery.addItem(card)
+            if self.rows:
+                self.gallery.setCurrentRow(selection)
+        self.gallery.blockSignals(False)
         self.update_preview()
 
     def handle_empty_action(self):
-        if self.query.text().strip() or self.filter.currentData() or (self.photos_only and self.tag_filter.currentData()):
+        if (self.query.text().strip() or self.date_filter.text().strip() or self.filter.currentData()
+                or (self.photos_only and self.tag_filter.currentData())):
             self.query.clear()
+            self.date_filter.clear()
             self.filter.setCurrentIndex(0)
             self.tag_filter.setCurrentIndex(0)
             self.reset_page()
@@ -623,10 +693,16 @@ class MainWindow(QMainWindow):
             self.add_item()
 
     def set_photo_view(self, enabled):
+        self.set_archive_view("photo" if enabled else "all")
+
+    def set_archive_view(self, mode):
+        self.archive_view = mode
+        enabled = mode == "photo"
         self.photos_only = enabled
-        self.view_buttons[enabled].setChecked(True)
-        self.heading.setText("사진 자료" if enabled else "업무자료")
+        self.view_buttons[{"photo": True, "all": False}.get(mode, mode)].setChecked(True)
+        self.heading.setText({"photo": "사진 자료", "chat": "대화 자료", "analysis": "분석 결과"}.get(mode, "업무자료"))
         self.tag_filter.setVisible(enabled)
+        self.gallery_toggle.setVisible(enabled)
         self.paging.setVisible(enabled)
         if enabled:
             self.reload_tags()
@@ -652,17 +728,26 @@ class MainWindow(QMainWindow):
         self.tag_filter.blockSignals(False)
 
     def selected_item(self):
-        index = self.table.currentRow()
+        index = (self.gallery.currentRow() if self.records.currentWidget() is self.gallery
+                 else self.table.currentRow())
         rows = getattr(self, "rows", ())
         return rows[index] if 0 <= index < len(rows) else None
+
+    @staticmethod
+    def local_archive_time(value):
+        try:
+            return datetime.fromisoformat(value).replace(tzinfo=timezone.utc).astimezone(KST).strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError):
+            return value
 
     def update_preview(self):
         row = self.selected_item()
         self.detail_title.setText(row["title"] if row else "선택한 자료가 없습니다")
         self.detail_meta.setText(
-            f'{STATUS[EvidenceStatus(row["evidence_status"])]}  ·  {row["created_at"]} UTC' if row else ""
+            f'{STATUS[EvidenceStatus(row["evidence_status"])]}  ·  '
+            f'{self.local_archive_time(row["photo_sent_utc"] or row["created_at"])}' if row else ""
         )
-        self.detail_body.setPlainText((row["content"] or "작성된 본문이 없습니다.") if row else "")
+        body = (row["content"] or "작성된 본문이 없습니다.") if row else ""
         attachment = str(self.data / row["original_path"]) if row and row["original_path"] else ""
         self.detail_attachment.setText(f"첨부: {Path(attachment).name}" if attachment else "")
         self.detail_attachment.setToolTip(f"<span>{escape(attachment)}</span>" if attachment else "")
@@ -689,9 +774,28 @@ class MainWindow(QMainWindow):
             bool(is_photo and Path(attachment).suffix.lower() in PHOTO_TYPES) and self.analysis_job is None
         )
         self.detail_tags.setVisible(is_photo)
+        self.photo_context_button.setVisible(is_photo)
         if is_photo:
             tags = self.repo.tags(row["id"])
             self.detail_tags.setText(" · ".join(tags) if tags else "태그 없음")
+            saved = self.repo.get_analysis(row["id"])
+            if saved:
+                try:
+                    result = PhotoAnalysisResult.model_validate_json(saved)
+                    body = result.summary
+                    if result.relationship:
+                        quotes = "\n".join(f"“{quote}”" for quote in result.conversation_evidence)
+                        body = f"대화와의 관계\n{result.relationship}\n{quotes}\n\n사진 설명\n{body}"
+                except ValueError:
+                    pass
+            link = self.repo.photo_context_link(row["id"])
+            context = self.photo_context_text(row["id"]) if link else ""
+            self.photo_analysis_button.setText("대화 기반 분석" if context else "사진 분석")
+            if link:
+                body += f"\n\n{link[0]} · 전후 대화 후보\n{context or '이 시각의 전후 대화가 보관되어 있지 않습니다.'}"
+            elif not saved:
+                body = "대화 연결로 채팅방을 지정한 뒤 사진을 분석할 수 있습니다."
+        self.detail_body.setPlainText(body)
         self.analyze_button.setEnabled(bool(row and row["content"].strip()) and self.analysis_job is None)
         self.result_button.setEnabled(bool(row and self.repo.get_analysis(row["id"])))
 
@@ -839,19 +943,25 @@ class MainWindow(QMainWindow):
 
     def save_analysis(self, item_id, result):
         try:
-            self.repo.save_analysis(item_id, result)
+            if getattr(self.analysis_job, "photo", None):
+                tags = PhotoAnalysisResult.model_validate_json(result).archive_tags()
+                self.repo.save_analysis(item_id, result, tags=tags)
+            else:
+                self.repo.save_analysis(item_id, result)
         except sqlite3.Error:
             self.stop_chat_batch()
             self.status.setText("AI 분석 결과 저장 실패")
             if not self.analysis_job.automatic:
                 QMessageBox.warning(self, "AI 분석", "결과를 로컬 DB에 저장하지 못했습니다.")
         else:
+            if getattr(self.analysis_job, "photo", None):
+                self.reload_tags()
             self.status.setText("AI 분석 결과를 저장했습니다.")
         if not self.analysis_job.automatic:
             self.show_analysis(result)
 
     def show_analysis(self, result):
-        data = AnalysisResult.model_validate_json(result)
+        data = PhotoAnalysisResult.model_validate_json(result)
         dialog = QDialog(self)
         dialog.setWindowTitle("AI 분석 결과 · 검토 필요")
         dialog.resize(620, 440)
@@ -860,9 +970,15 @@ class MainWindow(QMainWindow):
         text.setReadOnly(True)
         evidence = "\n".join(data.evidence) or "없음"
         review = "\n".join(data.needs_review) or "없음"
+        connection = ""
+        if data.relationship:
+            connection = f"대화와의 관계\n{data.relationship}\n\n"
+        if data.conversation_evidence:
+            quotes = "\n".join(f"“{quote}”" for quote in data.conversation_evidence)
+            connection += f"관련 대화 근거\n{quotes}\n\n"
         text.setPlainText(
             f"분류: {data.category}\n모델 신뢰도: {data.confidence}/100\n\n"
-            f"요약\n{data.summary}\n\n판단 근거\n{evidence}\n\n확인 필요\n{review}"
+            f"{connection}요약\n{data.summary}\n\n판단 근거\n{evidence}\n\n확인 필요\n{review}"
         )
         layout.addWidget(text)
         dialog.exec()
@@ -1116,7 +1232,8 @@ class MainWindow(QMainWindow):
         photo = Path(row["original_path"]) if self.batch_kind == "사진" else None
         if not photo:
             row["title"] = "카카오톡 대화"
-        self.run_analysis_job(AnalysisJob(row, self, self.chat_batch_provider, photo=photo, automatic=True))
+        self.run_analysis_job(AnalysisJob(row, self, self.chat_batch_provider, photo=photo, automatic=True,
+                                          context=row.get("photo_context", "")))
         self.status.setText(f"{self.batch_kind} 분석 {self.chat_batch_total - len(self.chat_batch)} / {self.chat_batch_total}")
 
     def toggle_photo_batch(self):
@@ -1138,8 +1255,12 @@ class MainWindow(QMainWindow):
         today = date.today().isoformat()
         first = QLineEdit(self.settings.value("photo_batch_first", today, type=str))
         last = QLineEdit(self.settings.value("photo_batch_last", today, type=str))
+        room = QLineEdit(self.settings.value("photo_batch_room", "", type=str))
         form.addRow("시작일 (YYYY-MM-DD)", first)
         form.addRow("종료일 (YYYY-MM-DD)", last)
+        form.addRow("같은 방의 사진이면 방 이름", room)
+        reanalyze = QCheckBox("기존 분석 사진도 다시 분석")
+        form.addRow(reanalyze)
         form.addRow(QLabel("카카오톡 기본 파일명에 기록된 한국 날짜를 사용합니다."))
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         buttons.accepted.connect(dialog.accept)
@@ -1154,10 +1275,12 @@ class MainWindow(QMainWindow):
         except ValueError:
             QMessageBox.warning(self, "날짜별 사진", "폴더와 날짜 범위를 확인하세요.")
             return
-        for key, value in (("folder", folder), ("first", start.isoformat()), ("last", end.isoformat())):
+        for key, value in (("folder", folder), ("first", start.isoformat()), ("last", end.isoformat()),
+                           ("room", room.text().strip())):
             self.settings.setValue(f"photo_batch_{key}", value)
         self.settings.sync()
-        self.archive_dated_photos(Path(folder), start, end, offer_analysis=True)
+        self.archive_dated_photos(Path(folder), start, end, offer_analysis=True,
+                                  reanalyze=reanalyze.isChecked())
 
     def resume_photo_archive(self):
         if self.analysis_job is not None or self.chat_batch is not None:
@@ -1174,7 +1297,7 @@ class MainWindow(QMainWindow):
             return
         self.archive_dated_photos(Path(folder), start, end, offer_analysis=False)
 
-    def archive_dated_photos(self, folder, start, end, *, offer_analysis):
+    def archive_dated_photos(self, folder, start, end, *, offer_analysis, reanalyze=False):
         try:
             photos = dated_kakao_photos(folder, start, end)
         except OSError:
@@ -1185,21 +1308,25 @@ class MainWindow(QMainWindow):
             return
         pending = {}
         unavailable = 0
+        room = self.settings.value("photo_batch_room", "", type=str)
         for path, sent, signature in photos:
             try:
+                sent_utc = sent.replace(tzinfo=KST).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
                 item = self.repo.import_attachment_record(
                     path, self.originals, expected=signature, return_existing=True,
-                    created_at=sent.replace(tzinfo=KST).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                    created_at=sent_utc,
                 )
                 if not item or not Path(item["original_path"]).is_file():
                     unavailable += 1
                     continue
-                if not self.repo.get_analysis(item["id"]):
+                if room:
+                    self.repo.link_photo_context(item["id"], room, sent_utc)
+                if reanalyze or not self.repo.get_analysis(item["id"]):
                     pending[item["id"]] = item
             except (OSError, sqlite3.Error):
                 unavailable += 1
         self.refresh()
-        self.status.setText(f"사진 확보 {len(photos) - unavailable}건 · 읽기 실패 {unavailable}건 · 미분석 {len(pending)}건")
+        self.status.setText(f"사진 확보 {len(photos) - unavailable}건 · 읽기 실패 {unavailable}건 · 분석 후보 {len(pending)}건")
         self.queue_settings.setValue("photo_batch_pending_ids", json.dumps(list(pending)))
         self.queue_settings.sync()
         if pending and offer_analysis:
@@ -1232,14 +1359,24 @@ class MainWindow(QMainWindow):
         if not self.has_deepseek_key():
             QMessageBox.information(self, "날짜별 사진", "사진을 보관했습니다. 분석하려면 DeepSeek 키를 등록하세요.")
             return
-        answer = QMessageBox.question(
-            self, "사진 전송 확인",
-            f"{label}의 보관된 미분석 사진 {len(pending)}장을 DeepSeek로 전송합니다. "
-            "파일명과 대화 내용은 전송하지 않습니다. API 사용료가 발생할 수 있습니다.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel, QMessageBox.StandardButton.Cancel,
-        )
-        if answer == QMessageBox.StandardButton.Yes and self.analysis_job is None:
-            self.begin_batch(pending, "DeepSeek", "사진")
+        rows = [dict(item, photo_context=self.photo_context_text(item["id"])) for item in pending]
+        linked = [item for item in rows if item["photo_context"]]
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("사진 전송 확인")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(f"{label}의 사진 {len(rows)}장을 DeepSeek로 전송합니다. "
+                       f"전후 대화가 연결된 사진은 {len(linked)}장입니다. API 사용료가 발생할 수 있습니다.")
+        combined = None
+        if linked:
+            dialog.setDetailedText("\n\n".join(f"{item['title']}\n{item['photo_context']}" for item in linked))
+            combined = dialog.addButton("사진과 전후 대화 전송", QMessageBox.ButtonRole.AcceptRole)
+        image_only = dialog.addButton("사진만 전송", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        if clicked is not None and clicked in (combined, image_only) and self.analysis_job is None:
+            self.begin_batch(rows if clicked == combined else pending, "DeepSeek", "사진")
 
     def show_photo_coverage(self):
         source, _ = QFileDialog.getOpenFileName(
@@ -1333,12 +1470,71 @@ class MainWindow(QMainWindow):
         if not self.has_deepseek_key():
             QMessageBox.warning(self, "사진 분석", "AI API 키 설정에서 DeepSeek 키를 등록하세요.")
             return
-        answer = QMessageBox.question(self, "사진 전송 확인",
-                                      "선택한 사진 1장을 DeepSeek로 전송합니다. API 사용료가 발생할 수 있습니다.",
-                                      QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                                      QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Yes and self.analysis_job is None:
-            self.run_analysis_job(AnalysisJob(row, self, "DeepSeek", photo=photo))
+        context = self.photo_context_text(row["id"])
+        dialog = QMessageBox(self)
+        dialog.setWindowTitle("사진 분석 전송 확인")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText("선택한 사진을 DeepSeek로 전송합니다. 대화와 함께 분석을 선택하면 아래 대화 후보도 전송합니다."
+                       if context else "선택한 사진 한 장을 DeepSeek로 전송합니다.")
+        if context:
+            dialog.setDetailedText(context)
+            combined = dialog.addButton("대화와 함께 분석", QMessageBox.ButtonRole.AcceptRole)
+        else:
+            combined = None
+        image_only = dialog.addButton("사진만 분석", QMessageBox.ButtonRole.ActionRole)
+        dialog.addButton(QMessageBox.StandardButton.Cancel)
+        dialog.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        dialog.exec()
+        clicked = dialog.clickedButton()
+        if clicked is not None and clicked in (image_only, combined) and self.analysis_job is None:
+            self.run_analysis_job(AnalysisJob(row, self, "DeepSeek", photo=photo,
+                                              context=context if clicked == combined else ""))
+
+    def photo_context_text(self, item_id):
+        rows = [(sent, body.strip()) for sent, body in self.repo.photo_context_messages(item_id)
+                if body.strip() and not MEDIA_MARKER.fullmatch(body.strip())][:8]
+        return "\n".join(
+            f"{datetime.fromisoformat(sent).replace(tzinfo=timezone.utc).astimezone(KST):%m-%d %H:%M}  {body[:320]}"
+            for sent, body in sorted(rows)
+        )
+
+    def link_selected_photo(self):
+        row = self.selected_item()
+        if not row or not row["original_path"]:
+            return
+        match = KAKAO_PHOTO_NAME.fullmatch(Path(row["original_path"]).stem)
+        if not match:
+            self.status.setText("대화 연결에는 카카오톡 기본 파일명에 기록된 사진 시각이 필요합니다.")
+            return
+        try:
+            sent = datetime.strptime("".join(match.groups()), "%Y%m%d%H%M%S")
+        except ValueError:
+            self.status.setText("사진 파일명에서 유효한 시각을 찾지 못했습니다.")
+            return
+        link = self.repo.photo_context_link(row["id"])
+        previous = link[0] if link else self.settings.value("chat_import_room", "", type=str)
+        room, accepted = QInputDialog.getText(self, "사진과 대화 연결", "이 사진을 받은 채팅방 이름", text=previous)
+        if accepted and room.strip():
+            self.repo.link_photo_context(
+                row["id"], room.strip(), sent.replace(tzinfo=KST).astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
+                replace=True,
+            )
+            self.refresh()
+
+    def fill_photo_tags(self):
+        entries = []
+        for item_id, path, result in self.repo.attachment_analyses():
+            if Path(path).suffix.lower() in PHOTO_SUFFIXES:
+                try:
+                    parsed = PhotoAnalysisResult.model_validate_json(result)
+                except ValueError:
+                    continue
+                if parsed.category in CATEGORIES:
+                    entries.extend((item_id, tag) for tag in parsed.archive_tags())
+        added = self.repo.add_tags(entries)
+        self.reload_tags()
+        self.refresh()
+        self.status.setText(f"기존 분석에서 사진 태그 {added}개를 추가했습니다.")
 
     def toggle_photo_inbox(self):
         if self.photo_inbox is not None:

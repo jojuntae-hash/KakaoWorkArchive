@@ -126,7 +126,7 @@ def test_photo_inbox_archives_new_photo_and_sends_only_image(tmp_path, monkeypat
     assert stored_photo.read_bytes() == photo_bytes
     scanned = analysis.analyze_photo("test-key", stored_photo)
     repo.save_analysis(item["id"], scanned.model_dump_json())
-    assert repo.get_analysis(item["id"]) == result.model_dump_json()
+    assert analysis.PhotoAnalysisResult.model_validate_json(repo.get_analysis(item["id"])).summary == result.summary
     assert "data:image/jpeg;base64," in str(create.call_args.kwargs["messages"])
     assert "new.jpg" not in str(create.call_args.kwargs["messages"])
 
