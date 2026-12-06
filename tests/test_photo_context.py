@@ -35,7 +35,7 @@ def test_photo_context_analysis_tags_and_search(tmp_path, monkeypatch):
         summary="대화에서 교체 작업용 자재 입고가 확인됨", category="자재·입고",
         evidence=[], confidence=80, needs_review=[], tags=["배관", "교체 작업", "배관"],
         relationship="교체 공정에 필요한 자재의 도착 보고를 뒷받침하는 사진입니다.",
-        conversation_evidence=["배관 교체 자재가 도착했습니다.", "만들어낸 근거"],
+        conversation_evidence=["M1", "M99"],
     )
     api = MagicMock()
     request = api.return_value.__enter__.return_value.chat.completions.create
@@ -46,7 +46,7 @@ def test_photo_context_analysis_tags_and_search(tmp_path, monkeypatch):
     received = analysis.analyze_photo("fixture", photo, context=context)
     assert context in request.call_args.kwargs["messages"][1]["content"][0]["text"]
     assert received.relationship == result.relationship
-    assert received.conversation_evidence == ["배관 교체 자재가 도착했습니다."]
+    assert received.conversation_evidence == [context]
     repo.set_tags(item["id"], ["수동 태그"])
     repo.save_analysis(item["id"], received.model_dump_json(), tags=received.archive_tags())
     assert repo.tags(item["id"]) == ["교체 작업", "배관", "수동 태그", "자재·입고"]
